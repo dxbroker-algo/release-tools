@@ -14,6 +14,11 @@
 # (every job that is has completed), and the wall it shortened silently is reported with the
 # job's name on a ⚠ line.
 #
+# A job that never got a runner (runner_name empty, or no step that ran) did no work: GitHub
+# stamps it with a start and an end and no runner, and counting it would set the wall on a
+# runner outage. It is named apart on a red line of its own, "ci-infra: no runner for <job>",
+# and never counted as time (E-568 part 2, T-2916; ruling
+# tasks/T-2909/ruling-2026-12-03-ci-time-runner-queue.md).
 # With CI_TIME_NEEDS set, the wall counts only the jobs it names (matched as the wait matches
 # them), and the late-job check looks only at them: every other job is listed apart, under
 # "outside this job's needs (not in the wall)", with its times (design ci-time-limits A6.1). Without
@@ -221,16 +226,33 @@ report() {
 			start_iso: (if (.started_at|type) == "string" then .started_at else "" end),
 			end_iso: (if (.completed_at|type) == "string" then .completed_at else "" end),
 			runner: (.runner_name // ""),
+			# Whether the API said anything about a runner at all. A fixture written before the
+			# field existed says nothing, and an absent field is not "no runner".
+			runner_known: ((.runner_name | type) == "string"),
+			# A step that concluded anything but "skipped": a job cancelled while it waited for a
+			# runner has no such step.
+			steps_ran: ([ (.steps // [])[] | select((.conclusion // "") != "" and .conclusion != "skipped") ] | length),
 			created: (.created_at | ts),
 			start: (.started_at | ts),
 			end: (.completed_at | ts)
 		})) as $jobs
 		| ($jobs | map(. + {
-			ran: (.start != null and .end != null and .conclusion != "skipped"),
+			# A job that never got a runner did no work (E-568 part 2, T-2916): GitHub stamps it
+			# with a start (its creation) and an end (its cancellation) and lists no runner and no
+			# step, so without this it would set the wall last end. It is its own red instead,
+			# and never run time.
+			norun: (.status == "completed"
+				and (.conclusion == "cancelled" or .conclusion == "failure")
+				and .runner_known and .runner == ""
+				and .steps_ran == 0),
 			# The own wait of the job. GitHub re-stamps a carried-over job creation to the
 			# attempt that kept it, so its start can precede it: the wait is 0, never negative.
 			queue: (if .start != null and .created != null then (if .start > .created then (.start - .created) else 0 end) else null end),
 			duration: (if .start != null and .end != null then (if .end >= .start then (.end - .start) else 0 end) else null end)
+		})) as $classified
+		| ($classified | map(. + {
+			# A run job: a start, an end, not a skip, and a runner that did at least one step.
+			ran: (.start != null and .end != null and .conclusion != "skipped" and (.norun | not))
 		}) | sort_by([(.start // 99999999999), .name])) as $rows_all
 		| ([$jobs[] | select(.status == "in_progress")]) as $running
 		| (if ($running | length) == 1 then $running[0]
@@ -240,6 +262,7 @@ report() {
 		| ($rows_all | map(select(($names | length) > 0 and (.name | in_needs($names) | not)
 			and ($self == null or .name != $self.name)))) as $outside
 		| ($rows_all - $outside) as $rows
+		| ([$rows[] | select(.norun) | .name]) as $no_runner
 		| ([$rows[] | select(.ran) | .start] | min) as $first
 		| ([$rows[] | select(.ran) | .end] | max) as $last
 		# The own wall of this attempt: its own jobs, from the first start to the last end.
@@ -336,6 +359,9 @@ report() {
 				"| job | status | start (UTC) | end (UTC) | queue | duration |",
 				"| --- | --- | --- | --- | --- | --- |"] + ($outside | map(row_text)) end)
 		+ ["", $verdict]
+		# A job that never got a runner is its own red, named and apart from the wall (E-568 part 2,
+		# T-2916): a runner outage must not pass silently, and it is not slow tests.
+		+ ($no_runner | map("ci-infra: no runner for \(.)"))
 		+ (if (($carried|tonumber) > 0) then [
 			"This attempt\u0027s own jobs: \(if $own_wall == null then "none ran to an end" else (($own_wall)|dur) + " (" + $own_first_clock + " → " + $own_last_clock + ")" end).",
 			"Kept from an earlier attempt: \(if $kept_wall == null then "none ran to an end" else (($kept_wall)|dur) + " (" + $kept_first_clock + " → " + $kept_last_clock + ")" end)\(if $carried_names != "" then " — " + $carried_names else "" end)."
@@ -552,6 +578,15 @@ if [ "$ENFORCE" = true ]; then
 		say "::error::CI time (S-37): the run has $TOTAL jobs and only $READ were read, so the wall is not known. The run is failed (enforce is on)."
 		exit 1
 	fi
+	# A job that never got a runner is its own red (E-568 part 2, T-2916): the report names each
+	# one, and it is never run time. Emitted before the wall's error so both show.
+	case "$REPORT" in
+	*"ci-infra: no runner for "*)
+		printf '%s\n' "$REPORT" | sed -n 's/^ci-infra: no runner for \(.*\)$/::error::ci-infra: no runner for \1/p'
+		NO_RUNNER=true
+		;;
+	*) NO_RUNNER=false ;;
+	esac
 	case "$REPORT" in
 	*"the wall of this attempt is not known"*)
 		# A job of this attempt has not finished: its wall is not known yet.
@@ -559,14 +594,19 @@ if [ "$ENFORCE" = true ]; then
 		exit 1
 		;;
 	*"no job ran in this run"*)
-		# Only a skipped job is proof that another job came back: the time job itself is in progress.
-		SKIPPED=$(printf '%s' "$JOBS" | jq -r '[(.jobs // [])[] | select(.status == "completed" and .conclusion == "skipped")] | length' 2>/dev/null || echo 0)
-		if [ "${SKIPPED:-0}" -eq 0 ] 2>/dev/null; then
-			say "::error::CI time (S-37): no job other than this one came back from the API, so the wall is not known. The run is failed (enforce is on)."
-			exit 1
+		if [ "$NO_RUNNER" = true ]; then
+			# Nothing ran, so there is no wall; the no-runner jobs above are the failure.
+			say "CI time (S-37): no job ran, so there is no wall; the jobs with no runner above are the failure."
+		else
+			# Only a skipped job is proof that another job came back: the time job itself is in progress.
+			SKIPPED=$(printf '%s' "$JOBS" | jq -r '[(.jobs // [])[] | select(.status == "completed" and .conclusion == "skipped")] | length' 2>/dev/null || echo 0)
+			if [ "${SKIPPED:-0}" -eq 0 ] 2>/dev/null; then
+				say "::error::CI time (S-37): no job other than this one came back from the API, so the wall is not known. The run is failed (enforce is on)."
+				exit 1
+			fi
+			# Another job came back and none ran to an end (every other job was skipped): a known wall of 0.
+			say "CI time (S-37): every other job was skipped: wall 0, under the $LIMIT min limit."
 		fi
-		# Another job came back and none ran to an end (every other job was skipped): a known wall of 0.
-		say "CI time (S-37): every other job was skipped: wall 0, under the $LIMIT min limit."
 		;;
 	*"— OVER the "*)
 		WALL=$(printf '%s\n' "$REPORT" | sed -n "s/.*the run's wall is \(.*\) — OVER the \(.*\) min limit\..*/\1/p" | head -n 1)
@@ -585,6 +625,9 @@ if [ "$ENFORCE" = true ]; then
 		exit 1
 		;;
 	esac
+	if [ "$NO_RUNNER" = true ]; then
+		exit 1
+	fi
 fi
 
 exit 0

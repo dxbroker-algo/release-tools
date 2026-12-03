@@ -11,7 +11,9 @@ description: >-
   - the attempt's own jobs, and the jobs it kept from an earlier attempt (measured with their own
   times) - of which the larger one is the wall of the run. A re-use is never a failure for the
   re-use itself; the kept wall can over-read, and the way out is a full re-run (`gh run rerun`, not
-  `--failed`).
+  `--failed`). A job that never got a runner (empty `runner_name`, or no step that ran) is named
+  apart, `ci-infra: no runner for <job>`, and never counted as time: with `enforce: "true"` it
+  fails the run, so a runner outage is never a silent green and never a slow-test red.
 inputs:
   limit:
     description: "The limit in minutes: 5 for a CI run, 20 for a prod CD run."
