@@ -1124,12 +1124,15 @@ push_tag() { # tag sha message [date]
 		GIT_COMMITTER_DATE=$NOW_ISO git -c user.name="$GIT_NAME" -c user.email="$GIT_EMAIL" tag -a "$1" -m "$3" "$2"
 	fi
 	if ! git push -q "$REMOTE" "refs/tags/$1" 2>"$WORK/push.err"; then
-		git fetch -q --force "$REMOTE" "+refs/tags/$1:refs/tags/$1" 2>/dev/null || true
-		if [ "$(tag_commit "$1" 2>/dev/null)" = "$(git rev-parse "$2")" ]; then
+		# the local tag is ours and proves nothing: only the remote's counts
+		git tag -d "$1" >/dev/null 2>&1 || true
+		if git ls-remote --exit-code "$REMOTE" "refs/tags/$1" >/dev/null 2>&1 &&
+			git fetch -q --force "$REMOTE" "+refs/tags/$1:refs/tags/$1" 2>/dev/null &&
+			[ "$(tag_commit "$1" 2>/dev/null)" = "$(git rev-parse "$2")" ]; then
 			log "$1 was pushed meanwhile, on the same commit"
 			return 0
 		fi
-		die "pushing $1: $(sed -n 1p "$WORK/push.err")"
+		die "pushing $1: $(cat "$WORK/push.err")"
 	fi
 	log "tagged $1 on $(git rev-parse --short=7 "$2")"
 }
