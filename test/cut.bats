@@ -250,6 +250,31 @@ setup() { setup_fixture; }
 	[[ $output == *"already records a post"* ]] || false
 }
 
+@test "a refused tag push is loud: its error is printed, no Release is made" {
+	land "feat: one (#1)"
+	cat >"$ORIGIN/hooks/pre-receive" <<'EOF'
+#!/usr/bin/env bash
+while read -r old new ref; do
+	case $ref in refs/tags/*)
+		echo "tag refused by the test" >&2
+		echo "second line of the reason" >&2
+		exit 1
+	esac
+done
+exit 0
+EOF
+	chmod +x "$ORIGIN/hooks/pre-receive"
+	run "$RELEASE" cut
+	[ "$status" -ne 0 ]
+	[[ $output == *"pushing v0.1.0: "* ]] || false
+	[[ $output == *"tag refused by the test"* ]] || false
+	[[ $output == *"second line of the reason"* ]] || false
+	[[ $output != *"pushed meanwhile"* ]] || false
+	[ -z "$(origin_tags)" ]
+	[ -z "$(git for-each-ref refs/tags)" ]
+	! grep -q 'release create' "$GH_STATE/calls.log" || false
+}
+
 @test "a crash between the tag and the Release: the next run finishes it" {
 	land "feat: one (#1)"
 	# the tag made it, nothing else
