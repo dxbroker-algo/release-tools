@@ -552,3 +552,35 @@ LAUNDER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-rerun-launder.json"
 	[[ $output == *"::error::CI time (S-37): the run's wall is 12m 58s, over the 5 min limit. It is the wall of the jobs kept from an earlier attempt; the way out is a full re-run (gh run rerun, not --failed)"* ]] || false
 	[[ $output != *"mixed attempts"* ]] || false
 }
+
+# A job that never got a runner (E-568 part 2, T-2916; ruling
+# tasks/T-2909/ruling-2026-12-03-ci-time-runner-queue.md): its own red, never run time.
+NORUNNER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-no-runner.json"
+NORUNNER_NEEDS="Static checks, Lint & Test, Terraform plan, Twilio config"
+
+@test "enforce: a slow run whose every job got a runner is a time red, and never a no-runner red" {
+	run bash "$CI_TIME" --jobs "$JOBS" --limit 2 --enforce
+	[ "$status" -eq 1 ]
+	[[ $output == *"over the 2 min limit"* ]] || false
+	[[ $output != *"ci-infra"* ]] || false
+}
+
+@test "this run's shape: jobs cancelled with no runner are named apart, and the wall is the jobs that ran" {
+	# Recorded 2026-12-03 (run 47139959563): the prod plan and the Twilio dry-run were created at
+	# 15:34:02 and ended at 15:49:03 with no runner and no step; counting them would have put the
+	# wall at 15m 19s. The jobs that ran span 15:33:44 → 15:37:25.
+	CI_TIME_NEEDS="$NORUNNER_NEEDS" run bash "$CI_TIME" --jobs "$NORUNNER" --limit 5 --enforce
+	[ "$status" -eq 1 ]
+	[[ $output == *"CI time (S-37): the run's wall is 3m 41s — under the 5 min limit."* ]] || false
+	[[ $output == *"ci-infra: no runner for Terraform plan (prod, read-only)"* ]] || false
+	[[ $output == *"ci-infra: no runner for Twilio config (dry-run, stg and prod)"* ]] || false
+	[[ $output == *"::error::ci-infra: no runner for Terraform plan (prod, read-only)"* ]] || false
+	[[ $output != *"15m 19s"* ]] || false
+}
+
+@test "report-only: a no-runner job is named, and the run is not failed" {
+	CI_TIME_NEEDS="$NORUNNER_NEEDS" run bash "$CI_TIME" --jobs "$NORUNNER" --limit 5
+	[ "$status" -eq 0 ]
+	[[ $output == *"ci-infra: no runner for Twilio config (dry-run, stg and prod)"* ]] || false
+	[[ $output == *"the run's wall is 3m 41s — under the 5 min limit."* ]] || false
+}
