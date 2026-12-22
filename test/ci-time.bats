@@ -332,9 +332,11 @@ DEPLOY="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-deploy.json"
 	CI_TIME_NEEDS="" CI_TIME_WAIT_SECONDS=20 run bash "$CI_TIME" --limit 20 --enforce
 	[ "$status" -eq 0 ]
 	[[ $output == *"reading again"* ]] || false
-	# the wall is the jobs that ran: Authorize 13:21:15 to the Cut 13:24:30. The skipped jobs
-	# are not in it.
-	[[ $output == *"the run's wall is 3m 15s"* ]] || false
+	# the wall is the path of the jobs that ran: Authorize 13:21:15 to the Cut 13:24:30 is a span of
+	# 3m 15s, and the 5 s the jobs waited for a runner along the chain are not in the wall (T-3794).
+	# The skipped jobs are links of zero length.
+	[[ $output == *"the run's wall is 3m 10s"* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 3m 15s"* ]] || false
 	[[ $output != *"::error::"* ]] || false
 	[ "$(cat "$SEQ/count")" -eq 2 ]
 }
@@ -437,7 +439,9 @@ JSON
 JSON
 	run bash "$CI_TIME" --jobs "$BATS_TEST_TMPDIR/jobs.json" --attempt 2 --run-started-at 2026-11-24T15:20:15Z
 	[ "$status" -eq 0 ]
-	[[ $output == *"the run's wall is 3m 00s"* ]] || false
+	# Both jobs were created together, so each starts its own path: the wall is the longer one
+	# (test, 15:20:40 to 15:23:30, 2m 50s), and not the span from 15:20:30, 3m 00s.
+	[[ $output == *"the run's wall is 2m 50s"* ]] || false
 	[[ $output == *"Queue before the first job: 15s"* ]] || false
 	[[ $output != *"Kept from an earlier attempt"* ]] || false
 }
@@ -489,10 +493,12 @@ LAUNDER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-rerun-launder.json"
 @test "a --failed rerun: the wall is the attempt's own jobs, the kept ones are named apart" {
 	run bash "$CI_TIME" --jobs "$RERUN" --attempt 2 --run-started-at 2026-11-26T02:53:27Z
 	[ "$status" -eq 0 ]
-	# The attempt's own jobs ran 02:53:52 (Select tests) to 02:59:28 (Staging gate): 5m 36s.
+	# The attempt's own jobs ran 02:53:52 (Select tests) to 02:59:28 (Staging gate): a span of 5m 36s,
+	# of which 48 s is the wait for a runner along the path: the wall is the path, 4m 48s.
 	# The six jobs the earlier attempt passed kept their times: their own span is 1m 01s.
-	[[ $output == *"the run's wall is 5m 36s"* ]] || false
-	[[ $output == *"This attempt's own jobs: 5m 36s (02:53:52 → 02:59:28)."* ]] || false
+	[[ $output == *"the run's wall is 4m 48s"* ]] || false
+	[[ $output == *"This attempt's own jobs: 4m 48s (02:53:52 → 02:59:28)."* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 5m 36s"* ]] || false
 	[[ $output == *"Kept from an earlier attempt: 1m 01s (02:43:32 → 02:44:33) — Terraform plan (prod, read-only) (an earlier attempt), Terraform test (stack module) (an earlier attempt), Twilio config (dry-run, stg and prod) (an earlier attempt), Infra change gate (an earlier attempt), Type check (mypy) (an earlier attempt), Static checks (an earlier attempt)."* ]] || false
 	[[ $output == *"Queue before the first job: 25s (excluded from the wall)."* ]] || false
 	[[ $output != *"| Static checks |"* ]] || false
@@ -506,15 +512,15 @@ LAUNDER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-rerun-launder.json"
 @test "a --failed rerun is never a failure for the re-use: the run goes on and the gate reads the attempt's wall" {
 	run bash "$CI_TIME" --jobs "$RERUN" --attempt 2 --run-started-at 2026-11-26T02:53:27Z --limit 10 --enforce
 	[ "$status" -eq 0 ]
-	[[ $output == *"the run's wall is 5m 36s — under the 10 min limit."* ]] || false
+	[[ $output == *"the run's wall is 4m 48s — under the 10 min limit."* ]] || false
 	[[ $output != *"::error::"* ]] || false
 	[[ $output != *"mixed attempts"* ]] || false
 }
 
 @test "a --failed rerun over the limit fails the run on the attempt's own wall" {
-	run bash "$CI_TIME" --jobs "$RERUN" --attempt 2 --run-started-at 2026-11-26T02:53:27Z --limit 5 --enforce
+	run bash "$CI_TIME" --jobs "$RERUN" --attempt 2 --run-started-at 2026-11-26T02:53:27Z --limit 4 --enforce
 	[ "$status" -eq 1 ]
-	[[ $output == *"::error::CI time (S-37): the run's wall is 5m 36s, over the 5 min limit."* ]] || false
+	[[ $output == *"::error::CI time (S-37): the run's wall is 4m 48s, over the 4 min limit."* ]] || false
 	[[ $output != *"mixed attempts"* ]] || false
 }
 
@@ -558,11 +564,24 @@ LAUNDER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-rerun-launder.json"
 NORUNNER="$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-no-runner.json"
 NORUNNER_NEEDS="Static checks, Lint & Test, Terraform plan, Twilio config"
 
+# Row (b), T-3794: a slow run with no queue is a time red. Two jobs in a chain, each picked up at
+# once: the path is 6m 00s of the jobs' own run time, over 5 min.
 @test "enforce: a slow run whose every job got a runner is a time red, and never a no-runner red" {
+	local f="$BATS_TEST_TMPDIR/slow.json"
+	cat >"$f" <<'JSON'
+{"total_count":3,"jobs":[
+{"name":"build","status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:00Z","started_at":"2026-12-22T10:00:02Z","completed_at":"2026-12-22T10:03:02Z","runner_name":"gr-1"},
+{"name":"test","status":"completed","conclusion":"success","created_at":"2026-12-22T10:03:02Z","started_at":"2026-12-22T10:03:03Z","completed_at":"2026-12-22T10:06:03Z","runner_name":"gr-2"},
+{"name":"CI time (S-37)","status":"in_progress","conclusion":null,"created_at":"2026-12-22T10:06:03Z","started_at":"2026-12-22T10:06:05Z","completed_at":null,"runner_name":"gr-3"}
+]}
+JSON
+	run bash "$CI_TIME" --jobs "$f" --limit 5 --enforce
+	[ "$status" -eq 1 ]
+	[[ $output == *"::error::CI time (S-37): the run's wall is "*", over the 5 min limit."* ]] || false
+	[[ $output != *"ci-infra"* ]] || false
 	run bash "$CI_TIME" --jobs "$JOBS" --limit 2 --enforce
 	[ "$status" -eq 1 ]
 	[[ $output == *"over the 2 min limit"* ]] || false
-	[[ $output != *"ci-infra"* ]] || false
 }
 
 @test "this run's shape: jobs cancelled with no runner are named apart, and the wall is the jobs that ran" {
@@ -583,4 +602,102 @@ NORUNNER_NEEDS="Static checks, Lint & Test, Terraform plan, Twilio config"
 	[ "$status" -eq 0 ]
 	[[ $output == *"ci-infra: no runner for Twilio config (dry-run, stg and prod)"* ]] || false
 	[[ $output == *"the run's wall is 3m 41s — under the 5 min limit."* ]] || false
+}
+
+# The wall is the longest path of the jobs' own run times (T-3794; ruling
+# tasks/T-3794/ruling-2026-12-22-ci-time-runner-queue.md §2): a job's wait for a runner is never
+# run time. The rows are the ruling's (a) to (f); (b) is the row above.
+
+@test "queue (a): a run whose jobs waited for runners is measured on its work: the span fails, the path passes" {
+	# The shape of dxb-frontend run 51086988828 (invented ids): the span is 7m 03s, the longest path of
+	# run times is PR files 14 s then VR shard 1, 2m 37s, and VR shard 1 waited 4m 12s for a runner.
+	run bash "$CI_TIME" --jobs "$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-queue-frontend.json" --limit 5 --enforce
+	[ "$status" -eq 0 ]
+	[[ $output == *"CI time (S-37): the run's wall is 2m 51s — under the 5 min limit."* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 7m 03s"* ]] || false
+	[[ $output == *"runner queue on the path: 4m 12s (runner supply, not code; not in the wall)."* ]] || false
+	[[ $output == *"| VR shard 1 | completed (success) | 14:54:39 | 14:57:16 | 4m 12s | 2m 37s |"* ]] || false
+	# over 2 min is a warning for the alerts channel, never a red
+	[[ $output == *"::warning::CI time (S-37): runner queue on the path: 4m 12s"* ]] || false
+	[[ $output != *"::error::"* ]] || false
+}
+
+@test "queue (c): the backend's chain through a skipped link is PR files, shard 6 and Lint & Test" {
+	# The shape of dxb-backend run 51087413450 (invented ids): Lint & Test is created 5 s after the
+	# skipped Coverage ended, and no other job ended near that moment, so the skipped job is the link.
+	run bash "$CI_TIME" --jobs "$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-queue-backend.json" --limit 5 --enforce
+	[ "$status" -eq 0 ]
+	# 24 s + 125 s + the 5 s between the link and Lint & Test + 26 s
+	[[ $output == *"the run's wall is 3m 00s — under the 5 min limit."* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 7m 56s"* ]] || false
+	[[ $output != *"path unreadable"* ]] || false
+}
+
+@test "queue (d): two jobs ended when a job was created: the larger path end is its predecessor" {
+	# short ended 10:00:34 after 4 s of work, long ended 10:00:36 after 34 s; "next" was created at
+	# 10:00:36 and waited 20 s for a runner. Its path starts at long's path end (34 s), not short's (4 s).
+	local f="$BATS_TEST_TMPDIR/two.json"
+	cat >"$f" <<'JSON'
+{"total_count":4,"jobs":[
+{"name":"short","status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:00Z","started_at":"2026-12-22T10:00:30Z","completed_at":"2026-12-22T10:00:34Z","runner_name":"gr-1"},
+{"name":"long","status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:00Z","started_at":"2026-12-22T10:00:02Z","completed_at":"2026-12-22T10:00:36Z","runner_name":"gr-2"},
+{"name":"next","status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:36Z","started_at":"2026-12-22T10:00:56Z","completed_at":"2026-12-22T10:01:56Z","runner_name":"gr-3"},
+{"name":"CI time (S-37)","status":"in_progress","conclusion":null,"created_at":"2026-12-22T10:01:56Z","started_at":"2026-12-22T10:01:58Z","completed_at":null,"runner_name":"gr-4"}
+]}
+JSON
+	run bash "$CI_TIME" --jobs "$f" --limit 5
+	[ "$status" -eq 0 ]
+	[[ $output == *"the run's wall is 1m 34s — under the 5 min limit."* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 1m 54s"* ]] || false
+	# a queue of 20 s is a line, not a warning
+	[[ $output == *"
+runner queue on the path: 20s (runner supply, not code; not in the wall)."* ]] || false
+	[[ $output != *"::warning::"* ]] || false
+}
+
+# Row (e): a dependent job no job ended before. The path cannot be read, and the gate judges the
+# span: it is never looser than before. The red below is the span's, so it holds before and after.
+unreadable_jobs() {
+	cat >"$BATS_TEST_TMPDIR/unreadable.json" <<'JSON'
+{"total_count":3,"jobs":[
+{"name":"build","status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:00Z","started_at":"2026-12-22T10:00:02Z","completed_at":"2026-12-22T10:01:02Z","runner_name":"gr-1"},
+{"name":"deploy","status":"completed","conclusion":"success","created_at":"2026-12-22T10:02:00Z","started_at":"2026-12-22T10:02:10Z","completed_at":"2026-12-22T10:06:10Z","runner_name":"gr-2"},
+{"name":"CI time (S-37)","status":"in_progress","conclusion":null,"created_at":"2026-12-22T10:06:10Z","started_at":"2026-12-22T10:06:12Z","completed_at":null,"runner_name":"gr-3"}
+]}
+JSON
+}
+
+@test "queue (e): a dependent job with no predecessor is judged on the span, and a slow span is a red" {
+	unreadable_jobs
+	run bash "$CI_TIME" --jobs "$BATS_TEST_TMPDIR/unreadable.json" --limit 5 --enforce
+	[ "$status" -eq 1 ]
+	[[ $output == *"::error::CI time (S-37): the run's wall is 6m 08s, over the 5 min limit."* ]] || false
+}
+
+@test "queue (e): the span is judged on a line of its own that says why" {
+	unreadable_jobs
+	run bash "$CI_TIME" --jobs "$BATS_TEST_TMPDIR/unreadable.json" --limit 5
+	[ "$status" -eq 0 ]
+	[[ $output == *"⚠ path unreadable (no job ended within 5 s of the creation of deploy): the run is judged on the span, 6m 08s (strict)."* ]] || false
+	[[ $output != *"runner queue on the path"* ]] || false
+}
+
+@test "queue (f): a --failed re-run measures the kept jobs as a path" {
+	# Attempt 1 ran build (55 s) then test, which waited 4 min for a runner and ran 60 s: the kept
+	# jobs span 5m 55s and their path is 1m 55s. Attempt 2 re-ran only deploy-check (60 s).
+	cat >"$BATS_TEST_TMPDIR/kept.json" <<'JSON'
+{"total_count":4,"jobs":[
+{"name":"build","run_attempt":1,"status":"completed","conclusion":"success","created_at":"2026-12-22T10:00:00Z","started_at":"2026-12-22T10:00:05Z","completed_at":"2026-12-22T10:01:00Z","runner_name":"gr-1"},
+{"name":"test","run_attempt":1,"status":"completed","conclusion":"success","created_at":"2026-12-22T10:01:00Z","started_at":"2026-12-22T10:05:00Z","completed_at":"2026-12-22T10:06:00Z","runner_name":"gr-2"},
+{"name":"deploy-check","run_attempt":2,"status":"completed","conclusion":"success","created_at":"2026-12-22T15:20:20Z","started_at":"2026-12-22T15:20:30Z","completed_at":"2026-12-22T15:21:30Z","runner_name":"gr-3"},
+{"name":"CI time (S-37)","run_attempt":2,"status":"in_progress","conclusion":null,"created_at":"2026-12-22T15:21:30Z","started_at":"2026-12-22T15:21:32Z","completed_at":null,"runner_name":"gr-4"}
+]}
+JSON
+	run bash "$CI_TIME" --jobs "$BATS_TEST_TMPDIR/kept.json" --attempt 2 --run-started-at 2026-12-22T15:20:15Z --limit 5 --enforce
+	[ "$status" -eq 0 ]
+	[[ $output == *"the run's wall is 1m 55s — under the 5 min limit."* ]] || false
+	[[ $output == *"This attempt's own jobs: 1m 00s (15:20:30 → 15:21:30)."* ]] || false
+	[[ $output == *"Kept from an earlier attempt: 1m 55s (10:00:05 → 10:06:00) — build (attempt 1), test (attempt 1)."* ]] || false
+	[[ $output == *"Span from the first job's start to the last job's end: 5m 55s"* ]] || false
+	[[ $output == *"runner queue on the path: 4m 00s"* ]] || false
 }

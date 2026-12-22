@@ -3,8 +3,22 @@
 #
 # The CI time job (design T-1723 §6 item 2, standing rule S-37) is the last job of a CI
 # workflow. It needs every other job, runs whatever they did (`if: always()`), and prints
-# this run's wall: the time from the first job's start to the last job's end, with the queue
-# before the first job excluded (design §2) and reported apart.
+# this run's wall: the longest path of the jobs' own run times (T-3794; ruling
+# tasks/T-3794/ruling-2026-12-22-ci-time-runner-queue.md §2), with the queue before the first job
+# excluded (design §2) and reported apart.
+#
+# The wall is the work, not the wait for a runner. Each job that ran contributes its run time,
+# completed_at - started_at; its queue, started_at - created_at, is never counted. A skipped job is
+# a link of zero length. A job's predecessor is the job that finished when it was created (within
+# 5 s; the larger path end when two qualify), and the gap between them stays counted, so a wait for
+# a job's needs is inside the wall. A job created with the run's first wave starts its path at 0.
+# GitHub creates a dependent job when its last need completes, so start - created is purely the
+# wait for a runner. The workflow file is never read: the predecessors come from the jobs payload.
+#
+# When the path cannot be read (a dependent job no job ended before, a creation time that is not the
+# job's own), the span, from the first job's start to the last job's end, is judged instead and a
+# line says so: the gate is never looser than the span. The report keeps every number: the span, each
+# job's queue, and "runner queue on the path". A path queue over 2 min is a ::warning::, never a red.
 #
 # The run's jobs, from the API, with the workflow's own GITHUB_TOKEN, inside the workflow (it
 # reads again while the API lags): no seat's quota, no second tool. The arithmetic is jq's.
@@ -43,13 +57,15 @@
 # the new attempt. So the attempt number does not tell them apart; their times do: a job that ran before
 # this attempt began is a job an earlier attempt ran. Those jobs are kept apart and named.
 #
-# Two walls, and the larger one is the run's wall: this attempt's own wall (its own jobs, from the first
-# one's start to the last one's end) and the kept wall (the jobs it kept, from the first one's start to
-# the last one's end, with their own times). An attempt that ran nothing of its own has the kept wall as
-# its wall, never 0. A re-use is never a failure for the re-use itself: the report names both walls.
+# Two walls, and the larger one is the run's wall: this attempt's own wall (its own jobs, as a path) and
+# the kept wall (the jobs it kept, with their own times, as a path over the kept jobs). An attempt that
+# ran nothing of its own has the kept wall as its wall, never 0. A re-use is never a failure for the
+# re-use itself: the report names both walls. GitHub re-stamps the creation of a kept job to the new
+# attempt, and a creation that is not the job's own cannot say what it waited for: that kept path is
+# unreadable and the kept span is judged.
 #
-# The kept wall can over-read: jobs kept from two earlier attempts span the gap between them, so the
-# wall of a run that was fine can read over the limit. The way out is a full re-run (`gh run rerun`, not
+# The kept wall can over-read: jobs kept from two earlier attempts span the gap between them, and a kept
+# path that cannot be read is judged on its span, so the wall of a run that was fine can read over the limit. The way out is a full re-run (`gh run rerun`, not
 # `--failed`), which measures every job as one attempt.
 #
 # REPORT-ONLY by default: it prints its table and its ⚠ line and exits 0, whatever it reads.
@@ -214,6 +230,50 @@ report() {
 			. as $jn | any($names[]; . as $n | $jn == $n or ($jn | startswith($n + " (")) or ($jn | startswith($n + " / ")));
 		def clock($iso):
 			if ($iso|type) == "string" and ($iso|length) >= 19 then $iso[11:19] else "—" end;
+		# measure($nodes; $earliest; $fs): the longest path of the run times of the jobs (T-3794 §2).
+		#
+		# A node is a job that ran to an end, or a skipped one (a link of zero length): {name, created,
+		# start, end, skipped}. The path start of a node is 0 when it was created with the first wave of the run
+		# (within 5 s of $earliest); otherwise it is the path end of its predecessor, the node whose end
+		# lies within 5 s of its creation (the larger path end when two qualify), plus the gap
+		# max(0, created - that end), so a dependency wait stays counted. Its path end is its start plus
+		# its own run time: the wait for a runner (start - created) is never counted. GitHub creates a
+		# dependent job when its last need completes, so that wait is purely the wait for a runner.
+		#
+		# It answers {ok, why, wall, queue}: the wall is the largest path end; queue is the wait for a
+		# runner along the path that sets it, from $fs (the start of the first job) on. It is not ok, and says
+		# why, when the creation time of a job is not its own (a job an earlier attempt ran, listed again) or when
+		# a dependent job has no predecessor: the caller then judges the span, never looser than before.
+		def measure($nodes; $earliest; $fs):
+			($nodes | sort_by([.end, (if .skipped then 1 else 0 end), .created, .name])) as $n
+			| (reduce range(0; $n | length) as $i ({res: [], why: null};
+				if .why != null then .
+				else . as $acc
+					| $n[$i] as $x
+					| (if $x.created == null
+						then "\($x.name) has no creation time"
+						elif $x.end < $x.created - 5 or (($x.skipped | not) and $x.start < $x.created - 1)
+						then "\($x.name) carries the creation time of a later attempt (a job an earlier attempt ran)"
+						else null end) as $bad
+					| ([range(0; $i) as $j | $acc.res[$j]
+						| select((($x.created - .end) | if . < 0 then -. else . end) <= 5)
+						| . + {gap: (if $x.created > .end then $x.created - .end else 0 end)}]
+						| max_by([.pe, .gap])) as $pred
+					| (if $x.created != null and $x.created <= $earliest + 5 then {ps: 0, pq: 0}
+						elif $pred == null then null
+						else {ps: ($pred.pe + $pred.gap), pq: $pred.pq} end) as $from
+					| if $bad != null then .why = $bad
+					elif $from == null then .why = "no job ended within 5 s of the creation of \($x.name)"
+					else .res += [{
+						pe: ($from.ps + (if $x.skipped then 0 else ($x.end - $x.start) end)),
+						pq: ($from.pq + (if $x.skipped then 0
+							else ([$x.start - (if $x.created > $fs then $x.created else $fs end), 0] | max) end)),
+						end: $x.end}]
+					end
+				end)) as $m
+			| if $m.why != null then {ok: false, why: $m.why, wall: null, queue: null}
+			elif ($m.res | length) == 0 then {ok: true, why: null, wall: null, queue: 0}
+			else ($m.res | max_by([.pe, .pq])) as $top | {ok: true, why: null, wall: $top.pe, queue: $top.pq} end;
 		def row_text:
 			"| \(.name) | \(.status)\(if .conclusion != "" then " (\(.conclusion))" else "" end) | \(clock(.start_iso)) | \(clock(.end_iso)) | \(.queue|dur) | \(.duration|dur) |";
 		(.jobs // []) as $all
@@ -265,9 +325,21 @@ report() {
 		| ([$rows[] | select(.norun) | .name]) as $no_runner
 		| ([$rows[] | select(.ran) | .start] | min) as $first
 		| ([$rows[] | select(.ran) | .end] | max) as $last
-		# The own wall of this attempt: its own jobs, from the first start to the last end.
+		# The span of this attempt: its own jobs, from the first start to the last end. It is the
+		# wall only when the path below cannot be read.
 		| (if $first == null then null
-		   elif $last < $first then 0 else $last - $first end) as $own_wall
+		   elif $last < $first then 0 else $last - $first end) as $own_span
+		| ([$rows[] | select(.created != null) | .created] | min) as $earliest
+		# The path of this attempt (T-3794 §2): the jobs that ran, and the skipped ones as links of
+		# zero length, each with its own run time and never its wait for a runner.
+		| ($rows | map(select((.ran or (.conclusion == "skipped" and .end != null and (.norun | not)))
+				and .status == "completed")
+			| {name, created, start, end, skipped: (.conclusion == "skipped")})) as $own_nodes
+		| (if $first == null then {ok: true, why: null, wall: null, queue: 0}
+			else measure($own_nodes; $earliest; $first) end) as $own_path
+		| (if $own_path.ok and $own_path.wall != null and $own_span != null
+			then ([$own_path.wall, $own_span] | min)
+			else $own_span end) as $own_wall
 		| (if $first == null then null
 		   else ($rows | map(select(.ran)) | sort_by(.start) | .[0] | clock(.start_iso)) end) as $own_first_clock
 		| (if $last == null then null
@@ -279,6 +351,7 @@ report() {
 			conclusion: (.conclusion // ""),
 			start_iso: (if (.started_at|type) == "string" then .started_at else "" end),
 			end_iso: (if (.completed_at|type) == "string" then .completed_at else "" end),
+			created: (.created_at | ts),
 			start: (.started_at | ts),
 			end: (.completed_at | ts)
 		})) as $kept_jobs
@@ -287,7 +360,19 @@ report() {
 		| ([$kept_ran[].start] | min) as $kept_first
 		| ([$kept_ran[].end] | max) as $kept_last
 		| (if $kept_first == null then null
-		   elif $kept_last < $kept_first then 0 else $kept_last - $kept_first end) as $kept_wall
+		   elif $kept_last < $kept_first then 0 else $kept_last - $kept_first end) as $kept_span
+		# The kept jobs go through the same path. GitHub re-stamps their creation to the new attempt
+		# when it lists them again, and a creation that is not theirs cannot say what they waited
+		# for: that path is unreadable, and the span is judged as before.
+		| ($kept_jobs | map(select(($names | length) == 0 or (.name | in_needs($names)))
+			| select(.end != null and (.start != null or .conclusion == "skipped"))
+			| {name, created, start, end, skipped: (.conclusion == "skipped")})) as $kept_nodes
+		| ([$kept_nodes[] | select(.created != null) | .created] | min) as $kept_earliest
+		| (if $kept_first == null then {ok: true, why: null, wall: null, queue: 0}
+			else measure($kept_nodes; $kept_earliest; $kept_first) end) as $kept_path
+		| (if $kept_path.ok and $kept_path.wall != null and $kept_span != null
+			then ([$kept_path.wall, $kept_span] | min)
+			else $kept_span end) as $kept_wall
 		| (if $kept_first == null then null
 		   else ($kept_ran | sort_by(.start) | .[0] | clock(.start_iso)) end) as $kept_first_clock
 		| (if $kept_last == null then null
@@ -310,7 +395,6 @@ report() {
 			elif $kept_wall == null then "own"
 			elif $kept_wall > $own_wall then "kept"
 			else "own" end) as $wall_which
-		| ([$rows[] | select(.created != null) | .created]|min) as $earliest
 		| ($run_started | ts) as $attempt_start
 		| (if $first == null then null
 			elif $attempt_start != null and $attempt_start <= $first then $first - $attempt_start
@@ -348,6 +432,18 @@ report() {
 			elif ($late | length) > 0
 			then "⚠ \($late | join(", ")) began, is still waiting, or ended after this job started, so \(if ($late|length) == 1 then "it is" else "they are" end) not in this job\u0027s needs: — add \(if ($late|length) == 1 then "it" else "them" end), or the wall is shortened silently."
 			else "needs: every job that ran is in this job\u0027s needs:." end) as $needs_line
+		# The path (T-3794 §2): the wall above is the longest path of the run times of the jobs. The
+		# span, and the wait for a runner along the path, are reported and never judged; a path that
+		# cannot be read is judged on the span, and says so.
+		| (if $wall_which == "kept" then $kept_path else $own_path end) as $path
+		| (if $wall_which == "kept" then $kept_span else $own_span end) as $span
+		| (if $path.ok and $path.wall != null and $span != null then [
+				"Span from the first job\u0027s start to the last job\u0027s end: \($span|dur) (the wait for a runner is inside it; the wall above is the path).",
+				"\(if $path.queue > 120 then "⚠ " else "" end)runner queue on the path: \($path.queue|dur) (runner supply, not code; not in the wall)."
+			] else [] end) as $path_lines
+		| ([ [[$own_path, "this attempt\u0027s own jobs", $own_span, $first], [$kept_path, "the jobs kept from an earlier attempt", $kept_span, $kept_first]][]
+			| select(.[3] != null and (.[0].ok | not))
+			| "⚠ path unreadable (\(.[0].why)): \(if ($carried|tonumber) > 0 then .[1] + " are" else "the run is" end) judged on the span, \(.[2]|dur) (strict)."]) as $unreadable_lines
 		| ([
 			"### CI time (S-37) — \($repo) run \($run)",
 			"",
@@ -367,6 +463,8 @@ report() {
 			"Kept from an earlier attempt: \(if $kept_wall == null then "none ran to an end" else (($kept_wall)|dur) + " (" + $kept_first_clock + " → " + $kept_last_clock + ")" end)\(if $carried_names != "" then " — " + $carried_names else "" end)."
 		] else [] end)
 		+ [$queue_line]
+		+ $path_lines
+		+ $unreadable_lines
 		+ (if $needs_line == "" then [] else [$needs_line] end)) | join("\n")
 		'
 }
@@ -376,9 +474,10 @@ write_summary() {
 	[ -n "$SUMMARY_FILE" ] || return 0
 	{
 		printf '%s\n\n' "$1"
-		printf 'The wall is from the first job\u0027s start to the last job\u0027s end; the queue before the\n'
-		printf 'first job is excluded. A re-run reads the larger of that attempt\u0027s own wall and the\n'
-		printf 'wall of the jobs it kept from an earlier attempt.\n'
+		printf 'The wall is the longest path of the jobs\u0027 own run times: a job\u0027s wait for a runner is never\n'
+		printf 'counted, a wait for a job\u0027s needs is. The span from the first job\u0027s start to the last job\u0027s\n'
+		printf 'end is judged only when the path cannot be read. A re-run reads the larger of that\n'
+		printf 'attempt\u0027s own wall and the wall of the jobs it kept from an earlier attempt.\n'
 		if [ "$ENFORCE" = true ]; then
 			printf 'The limit is %s min, enforced: a wall over it fails this run.\n' "$LIMIT"
 		else
@@ -563,6 +662,10 @@ fi
 
 say "$REPORT"
 write_summary "$REPORT"
+
+# A runner queue over 2 min on the path is a warning for the alerts channel, never a red
+# (T-3794 §2): it is runner supply, not code.
+printf '%s\n' "$REPORT" | sed -n 's/^⚠ runner queue on the path: \(.*\)$/::warning::CI time (S-37): runner queue on the path: \1/p'
 
 # The run has more jobs than the API returned (per_page): the wall covers what was read.
 TOTAL=$(printf '%s' "${JOBS_ALL:-$JOBS}" | jq -r 'if (.total_count|type) == "number" then .total_count else 0 end' 2>/dev/null || echo 0)
