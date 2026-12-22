@@ -543,12 +543,20 @@ Every job of every workflow carries a `timeout-minutes` (the hard kill: a hung j
 runner), and the last job is **CI time (S-37)**: it `needs:` every other job, runs whatever they
 did (`if: always()`), and prints what the run cost.
 
-- **The wall** runs from the first job's `started_at` to the last job's `completed_at`. The queue
-  before the first job is excluded (runner supply, not code) and reported apart; the waits between
-  the jobs are inside the wall, because the job graph is the team's. A job counts only when it ran
-  to an end: a skipped job (GitHub stamps it with a start and a completion at the same instant), a
-  job still queued, and the reporter itself (it reads the jobs while it is still running) are left
-  out of the wall.
+- **The wall** is the longest path of the jobs' own run times (T-3794; S-37 bounds the time CI takes to
+  do its work, and a job's wait for a runner is runner supply, not work). Each job that ran to an end
+  contributes `completed_at − started_at`; its queue, `started_at − created_at`, is never counted. A
+  skipped job is a link of zero length. GitHub creates a dependent job when its last need completes,
+  so a job's predecessor is the job that finished when it was created (±5 s; the larger path end when
+  two qualify), and the gap between them stays counted: a wait for a job's `needs:` is inside the wall.
+  A job created with the run's first wave starts its path at 0. The workflow file is never read.
+  The queue before the first job is excluded and reported apart, as before. A job still queued, and
+  the reporter itself (it reads the jobs while it is still running), are left out.
+- **When the path cannot be read** (a dependent job that no job ended before, or a creation time that
+  is not the job's own) the gate judges the span, from the first job's start to the last job's end,
+  and says so on a line of its own: it is never looser than the span.
+- **The report keeps every number:** the span, each job's queue in the table, and a line "runner queue
+  on the path". A path queue over 2 min is a `::warning::` (and a ⚠ line), never a red.
 - **It reads the run's jobs** with the workflow's own `GITHUB_TOKEN` (inside the workflow,
   `actions: read`) and prints the table: job, status, start, end, queue, duration. It reads again
   while the API lags (a job it reports on still running, or a job it counts but has not listed
@@ -575,6 +583,8 @@ did (`if: always()`), and prints what the run cost.
   wall, never 0. The report prints both ("This attempt's own jobs: …", "Kept from an earlier attempt: …"),
   and the `::error::` line names the wall that failed. A re-use is never a failure for the re-use itself:
   no negative queue, and the run goes on when the wall is under the limit.
+  The kept jobs are measured as a path too, but GitHub re-stamps their creation to the new attempt, which
+  cannot say what they waited for: that path is unreadable and the kept span is judged.
   The kept wall can over-read — jobs kept from two earlier attempts span the gap between them, so the wall
   of a run that was fine can read over the limit. The way out is a full re-run (`gh run rerun`, not
   `--failed`), which measures every job as one attempt.

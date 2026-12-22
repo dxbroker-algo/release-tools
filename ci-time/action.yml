@@ -1,8 +1,10 @@
 name: release-tools ci-time
 description: >-
-  Report what this CI run cost: the wall from the first job's start to the last job's end (the
-  queue before the first job excluded and reported apart), the table of the jobs, and the
-  verdict against the limit. It also prints a warning naming any job that began or ended after
+  Report what this CI run cost: the wall, the longest path of the jobs' own run times (a job's wait
+  for a runner is never counted, a wait for its needs is; the queue before the first job is
+  excluded and reported apart; a path that cannot be read is judged on the span, from the first
+  job's start to the last job's end), the table of the jobs, the span and the runner queue on the
+  path (over 2 min is a warning, never a failure), and the verdict against the limit. It also prints a warning naming any job that began or ended after
   this job started, because that job is missing from this job's `needs:` and shortens the wall
   silently. Report-only by default; with `enforce: "true"` it fails the run when the wall is over
   the limit, and fails closed when the run's jobs cannot be read. Run it as the last job, `if: always()`, with
