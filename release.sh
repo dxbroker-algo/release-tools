@@ -257,7 +257,7 @@ summary() {
 
 # ----------------------------------------------------------------- semver --
 
-is_semver() { printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+is_semver() { grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$1"; }
 
 # semver_gt A B: A > B
 semver_gt() {
@@ -1700,7 +1700,7 @@ merge_migrations() {
 
 # before_usable HEAD: --before is a commit this checkout has, and an ancestor of HEAD
 before_usable() {
-	[ -n "$BEFORE" ] && ! printf '%s' "$BEFORE" | grep -Eq '^0+$' &&
+	[ -n "$BEFORE" ] && ! grep -Eq '^0+$' <<<"$BEFORE" &&
 		git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
 		git merge-base --is-ancestor "$BEFORE" "$1" 2>/dev/null
 }
