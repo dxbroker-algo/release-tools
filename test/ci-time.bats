@@ -633,6 +633,20 @@ JSON
 	[[ $output != *"path unreadable"* ]] || false
 }
 
+@test "queue (c): a skipped link stamped a second before its creation is still after its predecessor" {
+	# The real backend shape: Coverage is created when shard 6 ends (14:54:29) and GitHub stamps its
+	# end 14:54:28. Taken in the order of the ends, Coverage comes before shard 6 and finds no
+	# predecessor; taken in the order of creation, it follows it.
+	local f="$BATS_TEST_TMPDIR/link.json"
+	jq '(.jobs[] | select(.name == "Coverage")) |= (.started_at = "2026-12-22T14:54:28Z" | .completed_at = "2026-12-22T14:54:28Z")
+		| (.jobs[] | select(.name == "Lint & Test")).created_at = "2026-12-22T14:54:30Z"' \
+		"$BATS_TEST_DIRNAME/fixtures/ci-time-jobs-queue-backend.json" >"$f"
+	run bash "$CI_TIME" --jobs "$f" --limit 5 --enforce
+	[ "$status" -eq 0 ]
+	[[ $output == *"the run's wall is 2m 57s — under the 5 min limit."* ]] || false
+	[[ $output != *"path unreadable"* ]] || false
+}
+
 @test "queue (d): two jobs ended when a job was created: the larger path end is its predecessor" {
 	# short ended 10:00:34 after 4 s of work, long ended 10:00:36 after 34 s; "next" was created at
 	# 10:00:36 and waited 20 s for a runner. Its path starts at long's path end (34 s), not short's (4 s).

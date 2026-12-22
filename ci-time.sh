@@ -240,12 +240,16 @@ report() {
 		# its own run time: the wait for a runner (start - created) is never counted. GitHub creates a
 		# dependent job when its last need completes, so that wait is purely the wait for a runner.
 		#
+		# The nodes are taken in the order they were created: a predecessor was created before the job
+		# that waits on it, whatever the second GitHub stamps on its end (a skipped link can end a second
+		# before the job it follows), so the order of the ends would lose it.
+		#
 		# It answers {ok, why, wall, queue}: the wall is the largest path end; queue is the wait for a
 		# runner along the path that sets it, from $fs (the start of the first job) on. It is not ok, and says
 		# why, when the creation time of a job is not its own (a job an earlier attempt ran, listed again) or when
 		# a dependent job has no predecessor: the caller then judges the span, never looser than before.
 		def measure($nodes; $earliest; $fs):
-			($nodes | sort_by([.end, (if .skipped then 1 else 0 end), .created, .name])) as $n
+			($nodes | sort_by([.created, .end, (if .skipped then 1 else 0 end), .name])) as $n
 			| (reduce range(0; $n | length) as $i ({res: [], why: null};
 				if .why != null then .
 				else . as $acc
